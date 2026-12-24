@@ -2,6 +2,8 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace PhoneBox.Agent;
 
@@ -12,7 +14,9 @@ public sealed record LyricsResult(string Status, string? Title = null, string? A
     string? Plain = null, bool Instrumental = false);
 
 /// <summary>
-/// Lyrics from LRCLIB (https://lrclib.net), a free and open lyrics database that needs no account or key. The agent asks
+/// Lyrics from LRCLIB (https://lrclib.net), a free and open lyrics database that needs no account or key. When LRCLIB has
+/// nothing for a song, BetterLyrics (lyrics-api.boidu.dev), lrc.red and KuGou (lyrics.kugou.com) are asked in that order
+/// for timed lyrics; they are sent the title and artist, BetterLyrics also the album and length, KuGou the length. The agent asks
 /// it, not the phone, and only for a Synced lyrics widget on an enabled page whose "Look up lyrics on LRCLIB" is turned on
 /// (off by default, per widget) or a media widget with its "Look up lyrics on LRCLIB" option on; it
 /// sends the title, artist, album and length of the track playing now, nothing else. Answers are kept in memory only
@@ -37,6 +41,7 @@ public sealed partial class LyricsService : IDisposable
     private readonly ConfigStore _config;
     private readonly ILogger<LyricsService> _log;
     private readonly HttpClient _http;
+    private readonly HttpClient? _other; // the fallback services; null: LRCLIB only
     private readonly Func<long> _clock;
     private readonly Lock _gate = new();
     private readonly Dictionary<string, (LyricsResult Result, long Until)> _cache = [];
@@ -44,7 +49,8 @@ public sealed partial class LyricsService : IDisposable
     private int _failures;   // failed lookups in a row
     private long _quietUntil; // no request to LRCLIB before this (clock ms), after a failure
 
-    public LyricsService(ConfigStore config, ILogger<LyricsService> log, HttpMessageHandler? handler = null, Func<long>? clock = null)
+    public LyricsService(ConfigStore config, ILogger<LyricsService> log, HttpMessageHandler? handler = null, Func<long>? clock = null,
+        HttpMessageHandler? fallbackHandler = null)
     {
         _config = config;
         _log = log;
@@ -61,7 +67,22 @@ public sealed partial class LyricsService : IDisposable
             MaxResponseContentBufferSize = 2 * 1024 * 1024, // a song's lyrics are a few KB; a search answer is a short list
         };
         // LRCLIB asks clients to say who they are
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd($"PhoneBox/{AppPaths.Version} (+https://github.com/ersinkoc/phonebox)");
+        var agent = $"PhoneBox/{AppPaths.Version} (+https://github.com/ersinkoc/phonebox)";
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd(agent);
+        // a test that replaces LRCLIB (handler) reaches no other service unless it replaces those too (fallbackHandler)
+        if (handler is null || fallbackHandler is not null)
+        {
+            _other = new HttpClient(fallbackHandler ?? new SocketsHttpHandler
+            {
+                PooledConnectionLifetime = TimeSpan.FromMinutes(10), AllowAutoRedirect = false,
+                AutomaticDecompression = DecompressionMethods.All,
+            })
+            {
+                Timeout = FallbackTimeout,
+                MaxResponseContentBufferSize = 1024 * 1024,
+            };
+            _other.DefaultRequestHeaders.UserAgent.ParseAdd(agent);
+        }
     }
 
     /// <summary>
@@ -132,6 +153,8 @@ public sealed partial class LyricsService : IDisposable
             // failures in a row keep counting, so the next one waits longer
             var failed = new StrongBox<bool>();
             result = await Fetch(title, artist, album, seconds, combined, failed);
+            // only after a clean miss: an LRCLIB failure keeps its own back-off and is not papered over
+            if (result.Status == "notfound") result = await Fallback(title, artist, album, seconds) ?? result;
             keep = result.Status switch { "ok" => 6 * 3600_000L, "off" => 0, _ => 30 * 60_000L };
             if (!failed.Value) lock (_gate) _failures = 0;
         }
@@ -291,6 +314,174 @@ public sealed partial class LyricsService : IDisposable
         return wide ?? new LyricsResult("notfound");
     }
 
+    // ---- Fallback services, asked only when LRCLIB has nothing. Timed lyrics only, as LRC. ----
+
+    internal static readonly TimeSpan FallbackTimeout = TimeSpan.FromSeconds(8);
+
+    private async Task<LyricsResult?> Fallback(string title, string artist, string album, int seconds)
+    {
+        if (_other is null || artist.Length == 0) return null; // a title alone would match other artists' songs
+        var first = FirstArtist(artist);
+        (string Name, Func<Task<string?>> Get)[] services =
+        [
+            ("BetterLyrics", () => BetterLyrics(title, first, album, seconds)),
+            ("lrc.red", () => LrcRed(title, first, seconds)),
+            ("KuGou", () => KuGou(title, first, seconds)),
+        ];
+        foreach (var (name, get) in services)
+        {
+            // the widgets' option may have been turned off while an earlier request ran
+            if (!_config.Get().Widgets(enabledPagesOnly: true).Any(w => (w.Type == "lyrics" && w.Bool("lookup") == true) || (w.Type == "media" && w.Bool("lyrics") == true)))
+                return new LyricsResult("off");
+            try
+            {
+                if (await get() is { Length: > 0 } lrc) return new LyricsResult("ok", Synced: lrc);
+            }
+            // one service failing (down, changed its answers) must not stop the next one
+            catch (Exception ex)
+            {
+                _log.LogInformation("lyrics: {Service} lookup failed ({Msg})", name, ex.GetBaseException().Message);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The body of a successful answer; null for 404 or 204.</summary>
+    private async Task<string?> Text(string url)
+    {
+        using var res = await _other!.GetAsync(url);
+        if (res.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.NoContent) return null;
+        res.EnsureSuccessStatusCode();
+        return await res.Content.ReadAsStringAsync();
+    }
+
+    private async Task<string?> BetterLyrics(string title, string artist, string album, int seconds)
+    {
+        var url = $"https://lyrics-api.boidu.dev/getLyrics?s={Uri.EscapeDataString(title)}&a={Uri.EscapeDataString(artist)}"
+            + (seconds > 0 ? $"&d={seconds}" : "");
+        // with the album first, then without it
+        foreach (var query in album.Length > 0 ? new[] { $"{url}&al={Uri.EscapeDataString(album)}", url } : [url])
+        {
+            if (await Text(query) is not { } body) continue;
+            using var doc = JsonDocument.Parse(body);
+            if (Str(doc.RootElement, "ttml") is { Length: > 0 } ttml) return TtmlToLrc(ttml);
+        }
+        return null;
+    }
+
+    private async Task<string?> LrcRed(string title, string artist, int seconds)
+    {
+        if (await Text($"https://lrc.red/api/v1?q={Uri.EscapeDataString($"{title} {artist}")}") is not { } body) return null;
+        using var doc = JsonDocument.Parse(body);
+        if (!doc.RootElement.TryGetProperty("results", out var results)) return null;
+        var wanted = WithoutTrailingGroups(title);
+        var best = results.EnumerateArray()
+            .Where(r => string.Equals(WithoutTrailingGroups(Str(r, "track_name") ?? ""), wanted, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(FirstArtist(Str(r, "artist_name") ?? ""), artist, StringComparison.OrdinalIgnoreCase)
+                && (seconds <= 0 || Num(r, "duration") is not { } d || Math.Abs(d - seconds) <= 2))
+            .OrderBy(r => Str(r, "timing_type") is "word" or "line" ? 0 : 1)
+            .ThenBy(r => Num(r, "duration") is { } d ? Math.Abs(d - seconds) : 999)
+            .FirstOrDefault();
+        if (best.ValueKind != JsonValueKind.Object || Str(best, "lyricsUrl") is not { Length: > 0 } link) return null;
+        // the address comes from the answer: follow it only to lrc.red
+        if (!Uri.TryCreate(new Uri("https://lrc.red"), link, out var uri) || uri.Scheme != Uri.UriSchemeHttps || uri.Host != "lrc.red")
+            return null;
+        return await Text(uri.AbsoluteUri) is { } ttml ? TtmlToLrc(ttml) : null;
+    }
+
+    private async Task<string?> KuGou(string title, string artist, int seconds)
+    {
+        // KuGou's candidates are picked by length alone, so without a length any song could come back
+        if (seconds <= 0) return null;
+        var keyword = Uri.EscapeDataString($"{WithoutTrailingGroups(title)} - {artist}");
+        if (await Text($"https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword={keyword}&duration={seconds * 1000L}") is not { } found)
+            return null;
+        using var search = JsonDocument.Parse(found);
+        if (!search.RootElement.TryGetProperty("candidates", out var candidates)) return null;
+        var best = candidates.EnumerateArray()
+            .Where(c => Num(c, "duration") is { } ms && Math.Abs(ms / 1000 - seconds) <= 8)
+            .OrderBy(c => Math.Abs(Num(c, "duration")!.Value / 1000 - seconds))
+            .FirstOrDefault();
+        if (best.ValueKind != JsonValueKind.Object) return null;
+        var id = best.GetProperty("id").ToString(); // a string or a number
+        var key = Str(best, "accesskey");
+        if (key is null) return null;
+        var url = $"https://lyrics.kugou.com/download?fmt=lrc&charset=utf8&client=pc&ver=1&id={Uri.EscapeDataString(id)}&accesskey={Uri.EscapeDataString(key)}";
+        if (await Text(url) is not { } body) return null;
+        using var download = JsonDocument.Parse(body);
+        return Str(download.RootElement, "content") is { } base64
+            ? CleanKuGou(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(base64)))
+            : null;
+    }
+
+    private static string? Str(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static double? Num(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
+
+    /// <summary>KuGou's LRC without its header tags and credit lines ("作词：…"); null when no sung line is left.</summary>
+    internal static string? CleanKuGou(string lrc)
+    {
+        var lines = lrc.Split('\n').Select(l => l.Trim())
+            .Where(l => TimedLine().IsMatch(l) && !Credit().IsMatch(TimedLine().Replace(l, "").Trim()));
+        var text = string.Join('\n', lines);
+        return text.Length > 0 ? text : null;
+    }
+
+    /// <summary>TTML as line-timed LRC (word timings, translations and romanisations are left out); null without timed lines.</summary>
+    internal static string? TtmlToLrc(string ttml)
+    {
+        XDocument doc;
+        using (var reader = XmlReader.Create(new StringReader(ttml),
+            new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 512 * 1024 }))
+            doc = XDocument.Load(reader, LoadOptions.PreserveWhitespace);
+        var offset = Seconds(doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "audio")?.Attribute("lyricOffset")?.Value) ?? 0;
+        var lines = new List<(long Cs, string Text)>();
+        foreach (var p in doc.Descendants().Where(e => e.Name.LocalName == "body").Descendants().Where(e => e.Name.LocalName == "p"))
+        {
+            var begin = p.Attribute("begin")?.Value
+                ?? p.Descendants().Select(e => e.Attribute("begin")?.Value).FirstOrDefault(v => v is not null);
+            if (Seconds(begin) is not { } at) continue;
+            var text = Spaces().Replace(Words(p), " ").Trim();
+            if (text.Length > 0) lines.Add(((long)Math.Round(Math.Max(0, at + offset) * 100), text));
+        }
+        return lines.Count == 0 ? null : string.Join('\n', lines.OrderBy(l => l.Cs)
+            .Select(l => FormattableString.Invariant($"[{l.Cs / 6000:00}:{l.Cs / 100 % 60:00}.{l.Cs % 100:00}] {l.Text}")));
+
+        static string Words(XElement element) => string.Concat(element.Nodes().Select(node => node switch
+        {
+            // white space with a line break is the file's indentation, not a space between words
+            XText t => string.IsNullOrWhiteSpace(t.Value) && t.Value.Contains('\n') ? "" : t.Value,
+            XElement e when e.Attributes().Any(a => a.Name.LocalName == "role" && a.Value is "x-translation" or "x-roman") => "",
+            XElement e => Words(e),
+            _ => "",
+        }));
+
+        // "1:02.5", "00:01:02.500", "62.5s", "62500ms" or "62.5"
+        static double? Seconds(string? time)
+        {
+            if (string.IsNullOrWhiteSpace(time)) return null;
+            var t = time.Trim();
+            var scale = 1.0;
+            if (t.EndsWith("ms", StringComparison.Ordinal)) { scale = 0.001; t = t[..^2]; }
+            else if (t.EndsWith('s')) t = t[..^1];
+            double total = 0;
+            foreach (var part in t.Split(':'))
+            {
+                if (!double.TryParse(part, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n)) return null;
+                total = total * 60 + n;
+            }
+            return total * scale;
+        }
+    }
+
+    [GeneratedRegex(@"^(?:\[\d{1,3}:\d{2}(?:\.\d{1,3})?\])+")]
+    private static partial Regex TimedLine();
+
+    [GeneratedRegex(@"^(?:作词|作曲|词|曲|编曲|制作人|词曲|填词|混音|录音|监制|Lyrics|Composer|Composed by|Written by|Arranger|Producer)\s*[:：]", RegexOptions.IgnoreCase)]
+    private static partial Regex Credit();
+
     /// <summary>
     /// The searches to try for one track, widest first: as the player named it, then with the extra artists dropped
     /// (a string like "A (…)/B (…)" names them together), then with the bracketed extras of the title dropped too
@@ -441,7 +632,11 @@ public sealed partial class LyricsService : IDisposable
     [GeneratedRegex(@"\s+")]
     private static partial Regex Spaces();
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _other?.Dispose();
+    }
 }
 
 /// <summary>A lookup that reached a back-off started by another one (LRCLIB is left alone for <see cref="LeftMs"/>).</summary>
